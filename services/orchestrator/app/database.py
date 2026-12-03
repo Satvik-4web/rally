@@ -13,19 +13,26 @@ engine = create_engine(
 )
 
 
+def _ensure_column(cursor, table: str, column: str, ddl: str) -> None:
+    cursor.execute(f"PRAGMA table_info({table})")
+    cols = {row[1] for row in cursor.fetchall()}
+    if cols and column not in cols:
+        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
 @event.listens_for(engine, "connect")
 def set_sqlite_pragma(dbapi_connection, connection_record):
     if "sqlite" in settings.RALLY_DATABASE_URL:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
         try:
-            cursor.execute("PRAGMA table_info(ledger_events)")
-            cols = {row[1] for row in cursor.fetchall()}
-            if cols and "previous_hash" not in cols:
-                cursor.execute("ALTER TABLE ledger_events ADD COLUMN previous_hash VARCHAR(64) DEFAULT 'GENESIS'")
-            if cols and "entry_hash" not in cols:
-                cursor.execute("ALTER TABLE ledger_events ADD COLUMN entry_hash VARCHAR(64)")
+            _ensure_column(cursor, "ledger_events", "previous_hash", "previous_hash VARCHAR(64) DEFAULT 'GENESIS'")
+            _ensure_column(cursor, "ledger_events", "entry_hash", "entry_hash VARCHAR(64)")
+            _ensure_column(cursor, "approval_requests", "action_payload_json", "action_payload_json TEXT NOT NULL DEFAULT '{}'")
+            _ensure_column(cursor, "approval_requests", "channel", "channel VARCHAR(64) NOT NULL DEFAULT 'out_of_band_dialog'")
+            _ensure_column(cursor, "approval_requests", "expires_at", "expires_at DATETIME")
             dbapi_connection.commit()
         except Exception:
             pass

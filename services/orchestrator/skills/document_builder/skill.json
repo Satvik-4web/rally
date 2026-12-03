@@ -1,0 +1,13 @@
+{
+  "id": "document_builder",
+  "name": "Office Document Builder (Word, Excel, PowerPoint)",
+  "version": "3.0.0",
+  "description": "Generates formatted Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) files from natural language instructions.",
+  "permissions": ["filesystem.write"],
+  "risk_tier": 1,
+  "tools": [
+    {"name": "create_docx", "description": "Create Word document with headings, summary, and sections"},
+    {"name": "create_xlsx", "description": "Create Excel workbook with styled header row and tabular data"},
+    {"name": "create_pptx", "description": "Create PowerPoint slide deck with title slide and key takeaways"}
+  ]
+}

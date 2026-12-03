@@ -1,0 +1,13 @@
+{
+  "id": "dev_workflow",
+  "name": "Developer Workflow & AI Coding Prompt Skill",
+  "version": "3.0.0",
+  "description": "Runs tests, summarizes failures & tracebacks, switches/creates git branches, inspects diffs, and writes/pastes structured prompts into Antigravity or VS Code.",
+  "permissions": ["workspace.read", "git.branch", "test_runner", "ui.clipboard"],
+  "risk_tier": 1,
+  "tools": [
+    {"name": "run_tests_and_explain", "description": "Execute pytest/npm test and summarize why failures occurred"},
+    {"name": "git_branch_and_diff", "description": "Create/switch git branch or summarize working tree diff"},
+    {"name": "inject_coding_prompt", "description": "Expand prompt and paste cleanly into Antigravity or VS Code"}
+  ]
+}

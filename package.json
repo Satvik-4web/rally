@@ -1,13 +1,16 @@
 {
   "name": "rally-monorepo",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "workspaces": ["apps/desktop"],
   "scripts": {
     "start": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/start-rally.ps1",
+    "install:win": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/install-rally.ps1",
+    "uninstall:win": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/uninstall-rally.ps1",
     "dev:desktop": "npm --prefix apps/desktop run dev:vite",
     "dev:electron": "npm --prefix apps/desktop run dev:electron",
     "build:desktop": "npm --prefix apps/desktop run build",
-    "test:backend": "cd services/orchestrator && .venv\\Scripts\\pytest -v"
+    "test:backend": "cd services/orchestrator && .venv\\Scripts\\pytest -v",
+    "eval:100": "cd services/orchestrator && .venv\\Scripts\\python eval\\run_eval.py"
   }
 }

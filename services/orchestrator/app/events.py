@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from collections import deque
 from typing import Any
 from sqlalchemy.orm import Session
 from app.models import LedgerEvent, new_id, utcnow
@@ -28,6 +29,7 @@ def normalize_timestamp_str(ts: Any) -> str:
 class EventBus:
     def __init__(self) -> None:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=200)
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=250)
@@ -36,6 +38,39 @@ class EventBus:
 
     def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers.discard(q)
+
+    def get_replay_since(self, last_event_id: str | None, db: Session | None = None) -> list[dict[str, Any]]:
+        """Replays missed events after `last_event_id` for SSE Last-Event-ID reconnect support."""
+        if not last_event_id:
+            return []
+        recent = list(self._recent_events)
+        for idx, ev in enumerate(recent):
+            if ev.get("event_id") == last_event_id:
+                return recent[idx + 1 :]
+        if db is not None:
+            target = db.query(LedgerEvent).filter(LedgerEvent.id == last_event_id).first()
+            if target:
+                rows = (
+                    db.query(LedgerEvent)
+                    .filter(LedgerEvent.timestamp > target.timestamp)
+                    .order_by(LedgerEvent.timestamp.asc())
+                    .limit(100)
+                    .all()
+                )
+                return [
+                    {
+                        "event_id": r.id,
+                        "type": r.event_type,
+                        "timestamp": normalize_timestamp_str(r.timestamp),
+                        "mission_id": r.mission_id,
+                        "step_id": r.step_id,
+                        "previous_hash": r.previous_hash,
+                        "entry_hash": r.entry_hash,
+                        "payload": json.loads(r.payload_json or "{}"),
+                    }
+                    for r in rows
+                ]
+        return []
 
     def emit(
         self,
@@ -49,12 +84,11 @@ class EventBus:
         now = utcnow()
         payload_json = json.dumps(payload, sort_keys=True)
 
-        is_ephemeral = event_type.startswith("voice.live") or event_type == "voice.state.changed"
+        is_ephemeral = event_type.startswith("voice.live") or event_type == "voice.state.changed" or event_type.startswith("overlay.")
         prev_hash = None
         entry_hash = None
 
         if not is_ephemeral:
-            # Cryptographic Hash Chaining for durable audit events
             last_event = db.query(LedgerEvent).order_by(LedgerEvent.timestamp.desc(), LedgerEvent.id.desc()).first()
             prev_hash = last_event.entry_hash if (last_event and last_event.entry_hash) else GENESIS_HASH
             ts_str = normalize_timestamp_str(now)
@@ -83,6 +117,7 @@ class EventBus:
             "entry_hash": entry_hash,
             "payload": payload,
         }
+        self._recent_events.append(envelope)
         for q in list(self._subscribers):
             try:
                 q.put_nowait(envelope)
@@ -93,7 +128,6 @@ class EventBus:
     def verify_ledger_chain(self, db: Session) -> dict[str, Any]:
         """
         Cryptographically verifies the immutable tamper-evident event ledger chain.
-        Walks every recorded event and proves that previous_hash matches and entry_hash is valid.
         """
         events = db.query(LedgerEvent).order_by(LedgerEvent.timestamp.asc(), LedgerEvent.id.asc()).all()
         if not events:
@@ -101,7 +135,6 @@ class EventBus:
 
         expected_prev = GENESIS_HASH
         for idx, ev in enumerate(events):
-            # Check previous hash link
             if ev.previous_hash and ev.previous_hash != expected_prev:
                 return {
                     "valid": False,
@@ -109,7 +142,6 @@ class EventBus:
                     "event_id": ev.id,
                     "reason": f"Hash chain broken. Expected previous {expected_prev}, got {ev.previous_hash}",
                 }
-            # Verify entry hash integrity
             ts_str = normalize_timestamp_str(ev.timestamp)
             calc_hash = compute_event_hash(ev.previous_hash or GENESIS_HASH, ev.id, ev.event_type, ev.payload_json, ts_str)
             if ev.entry_hash and ev.entry_hash != calc_hash:

@@ -1,0 +1,12 @@
+{
+  "id": "browser_web",
+  "name": "Real-Profile Chrome DOM Controller & Summarizer",
+  "version": "3.0.0",
+  "description": "Attaches to your real logged-in Chrome profile via Playwright/CDP, inspects DOM safely with prompt-injection filtering, fills forms, and summarizes pages.",
+  "permissions": ["browser.read_dom", "browser.interact"],
+  "risk_tier": 1,
+  "tools": [
+    {"name": "open_url", "description": "Navigate Chrome or Edge to URL and verify window/title"},
+    {"name": "read_dom", "description": "Extract sanitized DOM summary and links"}
+  ]
+}

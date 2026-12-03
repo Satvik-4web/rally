@@ -1,0 +1,16 @@
+{
+  "id": "system_controls",
+  "name": "Windows System Controls",
+  "version": "3.0.0",
+  "description": "Adjust speaker volume, display brightness, Windows dark/light theme, Wi-Fi status, workstation lock, and timers/reminders.",
+  "permissions": ["system.audio", "system.display", "system.settings"],
+  "risk_tier": 1,
+  "always_confirm_tools": ["lock", "wifi_off"],
+  "tools": [
+    {"name": "set_volume", "description": "Set volume 0-100, mute, or unmute"},
+    {"name": "set_brightness", "description": "Set laptop display brightness 0-100"},
+    {"name": "set_dark_mode", "description": "Enable or disable Windows Dark Mode"},
+    {"name": "toggle_wifi", "description": "Inspect or toggle Wi-Fi adapter"},
+    {"name": "lock_screen", "description": "Lock Windows workstation"}
+  ]
+}

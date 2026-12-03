@@ -1,0 +1,12 @@
+{
+  "id": "app_launcher",
+  "name": "Universal Windows App & Window Manager",
+  "version": "3.0.0",
+  "description": "Indexes installed Start Menu shortcuts, UWP apps, Registry App Paths, and PATH binaries; launches/focuses apps and manages windows.",
+  "permissions": ["desktop.launch", "desktop.window_manage"],
+  "risk_tier": 1,
+  "tools": [
+    {"name": "launch_app", "description": "Launch or focus any installed Windows application"},
+    {"name": "manage_window", "description": "Minimize, maximize, snap left/right, or close a window"}
+  ]
+}

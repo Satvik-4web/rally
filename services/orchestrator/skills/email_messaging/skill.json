@@ -1,0 +1,13 @@
+{
+  "id": "email_messaging",
+  "name": "Gmail, WhatsApp Web & Slack Style-Matched Drafting",
+  "version": "3.0.0",
+  "description": "Resolves contacts, writes emails/messages matching your local Style Profile, opens drafts in Chrome, and enforces explicit confirmation before sending.",
+  "permissions": ["contacts.read", "browser.compose"],
+  "risk_tier": 1,
+  "always_confirm_tools": ["send_external_message"],
+  "tools": [
+    {"name": "compose_email_draft", "description": "Open Gmail/WhatsApp/Slack draft pre-filled in user's tone"},
+    {"name": "send_external_message", "description": "Transmit drafted message (ALWAYS requires approval)"}
+  ]
+}

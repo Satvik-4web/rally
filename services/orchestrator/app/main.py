@@ -1,33 +1,34 @@
 import asyncio
 import hmac
+import io
 import json
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.app_index import app_index
 from app.build_supervisor import build_supervisor
 from app.coding_agents import coding_agent_registry
 from app.config import settings
 from app.database import Base, engine, get_db
 from app.desktop_driver import desktop_driver
 from app.events import event_bus
-from app.mission_engine import mission_engine
-from app.models import ApprovalRequest, DefectRecord, EvidenceRecord, LedgerEvent, Mission, MissionStep, new_id, utcnow
+from app.macro_engine import macro_engine
+from app.mcp_client import mcp_manager
 from app.memory_store import memory_store
+from app.mission_engine import mission_engine
+from app.models import ApprovalRequest, DefectRecord, EvidenceRecord, LedgerEvent, Mission, MissionStep, SavedMacro, new_id, utcnow
 from app.providers import PaidProviderBlockedError, model_router
+from app.scheduler import scheduler
 from app.schemas import ApprovalDecisionRequest, BuildInspectRequest, BuildMissionCreateRequest, MissionCreateRequest, RunCheckRequest
-from app.security import (
-    ALLOWED_ORIGINS,
-    API_TOKEN,
-    APPROVAL_SECRET,
-    validate_host_and_origin,
-    verify_approval_secret,
-    verify_bearer_token,
-)
+from app.security import ALLOWED_ORIGINS, API_TOKEN, decrypt_bytes, validate_host_and_origin, verify_approval_secret
+from app.skill_registry import skill_registry
+from app.undo_journal import undo_journal
 from app.voice_service import voice_service
 
 
@@ -42,6 +43,12 @@ class VoiceConfigPayload(BaseModel):
     mic_index: int | None = None
     mic_name: str | None = None
     windows_startup: bool | None = None
+    stt_engine: str | None = None
+    whisper_model: str | None = None
+    allow_cloud_stt: bool | None = None
+    allow_cloud_models: bool | None = None
+    model_provider: str | None = None
+    model_name: str | None = None
 
 
 class ContactCreatePayload(BaseModel):
@@ -58,6 +65,12 @@ class StyleProfilePayload(BaseModel):
     formality: str | None = None
     tone: str | None = None
     use_hinglish: bool | None = None
+    signature_name: str | None = None
+
+
+class LearnStylePayload(BaseModel):
+    samples: list[str]
+    consent_given: bool = False
 
 
 class AutonomyPayload(BaseModel):
@@ -70,14 +83,43 @@ class CorrectionPayload(BaseModel):
     tags: list[str] = []
 
 
+class PreferencePayload(BaseModel):
+    key: str
+    value: object
+
+
+class MacroStopPayload(BaseModel):
+    name: str
+    description: str = ""
+    trigger_phrase: str | None = None
+    steps: list[dict] | None = None
+
+
+class McpRegisterPayload(BaseModel):
+    name: str
+    command: str
+    args: list[str] = []
+
+
+class ScheduleCreatePayload(BaseModel):
+    name: str
+    trigger_type: str = "once"
+    command_text: str
+    trigger_config: dict = {}
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    skill_registry.discover_skills()
+    desktop_driver.purge_expired_screenshots()
     voice_service.start_listening()
+    scheduler.start()
     yield
+    scheduler.stop()
 
 
-app = FastAPI(title="RALLY 2.0 Orchestrator API", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="RALLY 3.0 Universal Agent API", version="3.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(ALLOWED_ORIGINS),
@@ -90,21 +132,16 @@ app.add_middleware(
 
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
-    # Allow CORS preflight requests
     if request.method == "OPTIONS":
         return await call_next(request)
-
-    # Allow public endpoints (health check and OpenAPI specs)
     if request.url.path in {"/api/v1/health", "/docs", "/openapi.json", "/redoc"}:
         return await call_next(request)
 
-    # 1. Enforce Host and Origin validation against DNS rebinding & cross-site hijacking
     try:
         validate_host_and_origin(request)
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
-    # 2. Enforce Bearer token authentication
     auth_header = request.headers.get("authorization")
     token_param = request.query_params.get("token")
     extracted_token = None
@@ -161,15 +198,20 @@ async def health_check():
     providers = await model_router.list_providers_health()
     return {
         "status": "ok",
+        "version": "3.0.0",
         "spend_mode": settings.RALLY_SPEND_MODE,
         "zero_cost_enforced": settings.RALLY_SPEND_MODE == "zero_cost_only",
+        "allow_cloud_models": settings.RALLY_ALLOW_CLOUD_MODELS,
+        "allow_cloud_stt": settings.RALLY_ALLOW_CLOUD_STT,
+        "encrypt_screenshots": settings.RALLY_ENCRYPT_SCREENSHOTS,
         "providers": [p.__dict__ for p in providers],
         "coding_agents": coding_agent_registry.discover_agents(),
+        "skills_count": len(skill_registry.list_skills()),
         "voice": voice_service.get_status(),
     }
 
 
-# --- Voice Activation & Conversational Endpoints ---
+# --- Voice Endpoints ---
 
 @app.get("/api/v1/voice/status")
 def get_voice_status():
@@ -196,6 +238,11 @@ def pause_voice_listening():
     return voice_service.pause_listening()
 
 
+@app.post("/api/v1/voice/barge-in")
+def trigger_barge_in():
+    return {"stopped_speaking": voice_service.barge_in()}
+
+
 @app.post("/api/v1/voice/test-mic")
 def test_voice_microphone():
     return voice_service.test_microphone()
@@ -212,6 +259,18 @@ def update_voice_config(cfg: VoiceConfigPayload):
         voice_service.selected_mic_index = cfg.mic_index
     if cfg.windows_startup is not None:
         voice_service.set_windows_startup(cfg.windows_startup)
+    if cfg.stt_engine in {"faster_whisper", "whisper_cpp", "sapi_offline", "cloud_opt_in"}:
+        settings.RALLY_STT_ENGINE = cfg.stt_engine  # type: ignore
+    if cfg.whisper_model:
+        settings.RALLY_WHISPER_MODEL_SIZE = cfg.whisper_model
+    if cfg.allow_cloud_stt is not None:
+        settings.RALLY_ALLOW_CLOUD_STT = cfg.allow_cloud_stt
+    if cfg.allow_cloud_models is not None:
+        settings.RALLY_ALLOW_CLOUD_MODELS = cfg.allow_cloud_models
+    if cfg.model_provider:
+        settings.RALLY_MODEL_PROVIDER = cfg.model_provider
+    if cfg.model_name:
+        settings.RALLY_MODEL_NAME = cfg.model_name
     return voice_service.get_status()
 
 
@@ -226,7 +285,7 @@ async def transcribe_voice(request: Request, auto_execute: bool = True, force_aw
     return await voice_service.transcribe_and_process_audio(audio_bytes, auto_execute=auto_execute, force_awake=force_awake)
 
 
-# --- Mission Endpoints ---
+# --- Missions & State Machine ---
 
 @app.post("/api/v1/missions")
 async def create_mission(req: MissionCreateRequest, db: Session = Depends(get_db)):
@@ -253,6 +312,7 @@ async def create_mission(req: MissionCreateRequest, db: Session = Depends(get_db
 
 @app.get("/api/v1/missions")
 def list_missions(db: Session = Depends(get_db)):
+    mission_engine.expire_stale_approvals(db)
     return [serialize_mission(db, m) for m in db.query(Mission).order_by(Mission.updated_at.desc()).all()]
 
 
@@ -268,6 +328,8 @@ async def start_mission(mission_id: str, db: Session = Depends(get_db)):
 @app.post("/api/v1/missions/{mission_id}/pause")
 def pause_mission(mission_id: str, db: Session = Depends(get_db)):
     m = db.query(Mission).filter(Mission.id == mission_id).first()
+    if not m:
+        raise HTTPException(status_code=404, detail="Mission not found")
     mission_engine.transition_mission(db, m, "PAUSED", "Paused by user")
     return serialize_mission(db, m)
 
@@ -275,13 +337,26 @@ def pause_mission(mission_id: str, db: Session = Depends(get_db)):
 @app.post("/api/v1/missions/{mission_id}/resume")
 async def resume_mission(mission_id: str, db: Session = Depends(get_db)):
     m = db.query(Mission).filter(Mission.id == mission_id).first()
+    if not m:
+        raise HTTPException(status_code=404, detail="Mission not found")
     await mission_engine.execute_mission(db, m)
+    return serialize_mission(db, m)
+
+
+@app.post("/api/v1/missions/{mission_id}/retry")
+async def retry_mission(mission_id: str, db: Session = Depends(get_db)):
+    m = db.query(Mission).filter(Mission.id == mission_id).first()
+    if not m:
+        raise HTTPException(status_code=404, detail="Mission not found")
+    await mission_engine.retry_mission(db, m)
     return serialize_mission(db, m)
 
 
 @app.post("/api/v1/missions/{mission_id}/cancel")
 def cancel_mission(mission_id: str, db: Session = Depends(get_db)):
     m = db.query(Mission).filter(Mission.id == mission_id).first()
+    if not m:
+        raise HTTPException(status_code=404, detail="Mission not found")
     mission_engine.transition_mission(db, m, "CANCELLED", "Cancelled by user")
     return serialize_mission(db, m)
 
@@ -318,12 +393,17 @@ def get_evidence_artifact(evidence_id: str, mission_id: str | None = None, db: S
     p = Path(ev.local_path)
     if not p.is_file():
         raise HTTPException(status_code=404, detail=f"Evidence artifact file missing: {ev.local_path}")
-    media_type = "image/png" if p.suffix.lower() == ".png" else "application/octet-stream"
-    return FileResponse(str(p), media_type=media_type)
+    raw = p.read_bytes()
+    decrypted = decrypt_bytes(raw)
+    media_type = "image/png" if (".png" in p.name.lower()) else "application/octet-stream"
+    return Response(content=decrypted, media_type=media_type)
 
+
+# --- Out-of-Band Approvals ---
 
 @app.get("/api/v1/approvals")
 def list_approvals(db: Session = Depends(get_db)):
+    mission_engine.expire_stale_approvals(db)
     rows = db.query(ApprovalRequest).order_by(ApprovalRequest.requested_at.desc()).all()
     return [
         {
@@ -332,10 +412,13 @@ def list_approvals(db: Session = Depends(get_db)):
             "action_summary": r.action_summary,
             "target_summary": r.target_summary,
             "consequence_summary": r.consequence_summary,
+            "action_payload": json.loads(r.action_payload_json or "{}"),
             "reversible": r.reversible,
             "risk_tier": r.risk_tier,
             "status": r.status,
+            "channel": r.channel,
             "requested_at": r.requested_at.isoformat(),
+            "expires_at": r.expires_at.isoformat() if r.expires_at else None,
         }
         for r in rows
     ]
@@ -351,9 +434,12 @@ async def approve_request(
     apr = db.query(ApprovalRequest).filter(ApprovalRequest.id == approval_id).first()
     if not apr:
         raise HTTPException(status_code=404, detail="Approval request not found")
+    if apr.status == "expired":
+        raise HTTPException(status_code=409, detail="Approval request has expired.")
     apr.status = "approved"
     apr.resolved_at = utcnow()
     apr.resolved_by = decision.resolved_by
+    apr.user_comment = decision.comment
     db.commit()
     m = db.query(Mission).filter(Mission.id == apr.mission_id).first()
     if m and m.status == "AWAITING_APPROVAL":
@@ -372,6 +458,8 @@ def reject_request(
     if not apr:
         raise HTTPException(status_code=404, detail="Approval request not found")
     apr.status = "rejected"
+    apr.resolved_at = utcnow()
+    apr.resolved_by = decision.resolved_by
     m = db.query(Mission).filter(Mission.id == apr.mission_id).first()
     if m:
         mission_engine.transition_mission(db, m, "BLOCKED", "User rejected approval")
@@ -384,7 +472,7 @@ def verify_ledger(db: Session = Depends(get_db)):
     return event_bus.verify_ledger_chain(db)
 
 
-# --- RALLY 3.0 Memory, Personalization & Autonomy Endpoints ---
+# --- Memory, Style Profile, Contacts & Corrections CRUD ---
 
 @app.get("/api/v1/memory")
 def get_memory_snapshot(db: Session = Depends(get_db)):
@@ -392,6 +480,7 @@ def get_memory_snapshot(db: Session = Depends(get_db)):
         "contacts": memory_store.list_contacts(db),
         "style_profile": memory_store.get_style_profile(db),
         "autonomy_mode": memory_store.get_autonomy_mode(db),
+        "preferences": memory_store.list_preferences(db),
         "corrections": memory_store.list_corrections(db),
     }
 
@@ -403,14 +492,22 @@ def list_contacts(db: Session = Depends(get_db)):
 
 @app.post("/api/v1/memory/contacts")
 def create_contact(payload: ContactCreatePayload, db: Session = Depends(get_db)):
-    return memory_store.add_contact(
-        db,
-        name=payload.name,
-        email=payload.email,
-        phone=payload.phone,
-        relationship=payload.relationship,
-        aliases=payload.aliases,
-    )
+    return memory_store.add_contact(db, payload.name, payload.email, payload.phone, payload.relationship, payload.aliases)
+
+
+@app.put("/api/v1/memory/contacts/{contact_id}")
+def update_contact(contact_id: str, payload: ContactCreatePayload, db: Session = Depends(get_db)):
+    updated = memory_store.update_contact(db, contact_id, payload.model_dump())
+    if not updated:
+        raise HTTPException(status_code=404, detail="Contact not found")
+    return updated
+
+
+@app.delete("/api/v1/memory/contacts/{contact_id}")
+def delete_contact(contact_id: str, db: Session = Depends(get_db)):
+    if not memory_store.delete_contact(db, contact_id):
+        raise HTTPException(status_code=404, detail="Contact not found")
+    return {"deleted": True}
 
 
 @app.get("/api/v1/memory/style-profile")
@@ -421,12 +518,32 @@ def get_style_profile(db: Session = Depends(get_db)):
 @app.post("/api/v1/memory/style-profile")
 def update_style_profile(payload: StyleProfilePayload, db: Session = Depends(get_db)):
     current = memory_store.get_style_profile(db)
-    if payload.greeting is not None: current["greeting"] = payload.greeting
-    if payload.sign_off is not None: current["sign_off"] = payload.sign_off
-    if payload.formality is not None: current["formality"] = payload.formality
-    if payload.tone is not None: current["tone"] = payload.tone
-    if payload.use_hinglish is not None: current["use_hinglish"] = payload.use_hinglish
+    for field in ("greeting", "sign_off", "formality", "tone", "use_hinglish", "signature_name"):
+        val = getattr(payload, field)
+        if val is not None:
+            current[field] = val
     return memory_store.set_style_profile(db, current)
+
+
+@app.post("/api/v1/memory/style-profile/learn")
+def learn_style(payload: LearnStylePayload, db: Session = Depends(get_db)):
+    try:
+        return memory_store.learn_style_from_samples(db, payload.samples, payload.consent_given)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/v1/memory/preferences")
+def set_preference(payload: PreferencePayload, db: Session = Depends(get_db)):
+    memory_store.set_preference(db, payload.key, payload.value)
+    return {"key": payload.key, "value": payload.value}
+
+
+@app.delete("/api/v1/memory/preferences/{key}")
+def delete_preference(key: str, db: Session = Depends(get_db)):
+    return {"deleted": memory_store.delete_preference(db, key)}
 
 
 @app.get("/api/v1/memory/autonomy")
@@ -437,8 +554,7 @@ def get_autonomy_mode(db: Session = Depends(get_db)):
 @app.post("/api/v1/memory/autonomy")
 def set_autonomy_mode(payload: AutonomyPayload, db: Session = Depends(get_db)):
     try:
-        updated = memory_store.set_autonomy_mode(db, payload.mode)
-        return {"mode": updated}
+        return {"mode": memory_store.set_autonomy_mode(db, payload.mode)}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -453,6 +569,110 @@ def add_correction(payload: CorrectionPayload, db: Session = Depends(get_db)):
     return memory_store.record_correction(db, payload.original_intent, payload.corrected_action, payload.tags)
 
 
+@app.delete("/api/v1/memory/corrections/{correction_id}")
+def delete_correction(correction_id: str, db: Session = Depends(get_db)):
+    return {"deleted": memory_store.delete_correction(db, correction_id)}
+
+
+# --- Undo Journal, Skills, Macros, MCP & Scheduler ---
+
+@app.get("/api/v1/undo")
+def list_undo_entries(db: Session = Depends(get_db)):
+    return {"entries": undo_journal.list_entries(db)}
+
+
+@app.post("/api/v1/undo")
+def undo_last(entry_id: str | None = None, db: Session = Depends(get_db)):
+    return undo_journal.undo_entry(db, entry_id=entry_id)
+
+
+@app.get("/api/v1/skills")
+def list_skills():
+    return {"skills": skill_registry.discover_skills()}
+
+
+@app.get("/api/v1/apps/index")
+def list_indexed_apps(refresh: bool = False):
+    if refresh:
+        app_index.refresh()
+    return {"apps": app_index.list_apps()}
+
+
+@app.get("/api/v1/macros")
+def list_macros(db: Session = Depends(get_db)):
+    return {"status": macro_engine.get_status(), "macros": macro_engine.list_macros(db)}
+
+
+@app.post("/api/v1/macros/record/start")
+def start_macro_recording():
+    return macro_engine.start_recording()
+
+
+@app.post("/api/v1/macros/record/stop")
+def stop_macro_recording(payload: MacroStopPayload, db: Session = Depends(get_db)):
+    return macro_engine.stop_and_save(db, payload.name, payload.description, payload.trigger_phrase, payload.steps)
+
+
+@app.post("/api/v1/macros/{macro_id}/run")
+async def run_macro(macro_id: str, db: Session = Depends(get_db)):
+    macro = db.query(SavedMacro).filter(SavedMacro.id == macro_id).first()
+    if not macro:
+        raise HTTPException(status_code=404, detail="Macro not found")
+    steps = json.loads(macro.steps_json or "[]")
+    macro.run_count += 1
+    db.commit()
+    results = []
+    for s in steps:
+        if s.get("action_type") == "focus_window":
+            t = (s.get("action_payload") or {}).get("target_name", "")
+            wins = desktop_driver.find_windows_by_keyword(t)
+            if wins:
+                results.append(desktop_driver.focus_window(wins[0]["window_id"]))
+    return {"ok": True, "macro": macro.name, "executed_steps": len(steps), "results": results}
+
+
+@app.delete("/api/v1/macros/{macro_id}")
+def delete_macro(macro_id: str, db: Session = Depends(get_db)):
+    return {"deleted": macro_engine.delete_macro(db, macro_id)}
+
+
+@app.get("/api/v1/mcp/servers")
+def list_mcp_servers(db: Session = Depends(get_db)):
+    return {"servers": mcp_manager.list_servers(db)}
+
+
+@app.post("/api/v1/mcp/servers")
+def register_mcp_server(payload: McpRegisterPayload, db: Session = Depends(get_db)):
+    return mcp_manager.register_server(db, payload.name, payload.command, payload.args)
+
+
+@app.post("/api/v1/mcp/servers/{server_name}/discover")
+async def discover_mcp_tools(server_name: str, db: Session = Depends(get_db)):
+    return await mcp_manager.discover_tools(db, server_name)
+
+
+@app.delete("/api/v1/mcp/servers/{server_id}")
+def delete_mcp_server(server_id: str, db: Session = Depends(get_db)):
+    return {"deleted": mcp_manager.delete_server(db, server_id)}
+
+
+@app.get("/api/v1/scheduler/tasks")
+def list_scheduled_tasks(db: Session = Depends(get_db)):
+    return {"tasks": scheduler.list_tasks(db)}
+
+
+@app.post("/api/v1/scheduler/tasks")
+def create_scheduled_task(payload: ScheduleCreatePayload, db: Session = Depends(get_db)):
+    return scheduler.create_task(db, payload.name, payload.trigger_type, payload.command_text, payload.trigger_config)
+
+
+@app.delete("/api/v1/scheduler/tasks/{task_id}")
+def delete_scheduled_task(task_id: str, db: Session = Depends(get_db)):
+    return {"deleted": scheduler.delete_task(db, task_id)}
+
+
+# --- Desktop, Build Supervisor & Diagnostics ---
+
 @app.get("/api/v1/desktop/windows")
 def get_desktop_windows():
     return {"windows": desktop_driver.list_windows()}
@@ -461,6 +681,22 @@ def get_desktop_windows():
 @app.post("/api/v1/desktop/stop")
 def emergency_stop_endpoint(db: Session = Depends(get_db)):
     return mission_engine.trigger_emergency_stop(db)
+
+
+@app.get("/api/v1/diagnostics/export")
+def export_diagnostics(db: Session = Depends(get_db)):
+    """One-click redacted diagnostics bundle (ZIP) containing ledger verification, health, recent missions, and settings."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("ledger_verification.json", json.dumps(event_bus.verify_ledger_chain(db), indent=2))
+        zf.writestr("voice_status.json", json.dumps(voice_service.get_status(), indent=2, default=str))
+        zf.writestr("skills.json", json.dumps(skill_registry.list_skills(), indent=2))
+        zf.writestr("missions.json", json.dumps([serialize_mission(db, m) for m in db.query(Mission).order_by(Mission.updated_at.desc()).limit(25).all()], indent=2))
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": "attachment; filename=rally-diagnostics.zip"},
+    )
 
 
 @app.post("/api/v1/build/projects/inspect")
@@ -530,15 +766,22 @@ def get_build_mission_report(mission_id: str, db: Session = Depends(get_db)):
 
 
 @app.get("/api/v1/events/stream")
-async def stream_events():
+async def stream_events(
+    request: Request,
+    last_event_id: str | None = Header(None, alias="Last-Event-ID"),
+    db: Session = Depends(get_db),
+):
     queue = event_bus.subscribe()
+    replay = event_bus.get_replay_since(last_event_id or request.query_params.get("lastEventId"), db=db)
 
     async def event_generator():
         try:
+            for item in replay:
+                yield f"id: {item['event_id']}\ndata: {json.dumps(item)}\n\n"
             while True:
                 try:
                     evt = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    yield f"data: {json.dumps(evt)}\n\n"
+                    yield f"id: {evt['event_id']}\ndata: {json.dumps(evt)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
         finally:

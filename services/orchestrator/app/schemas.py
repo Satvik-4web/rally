@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 AllowedActionType = Literal[
     "launch_app",
     "focus_window",
+    "manage_window",
     "capture_screenshot",
     "click",
     "double_click",
@@ -11,21 +12,35 @@ AllowedActionType = Literal[
     "press_key",
     "scroll",
     "open_url",
+    "read_dom",
     "select_text",
     "copy_text",
     "paste_text",
     "read_ui_tree",
+    "list_windows",
     "wait_for_condition",
     "run_approved_command",
     "open_folder",
+    "search_files",
+    "file_operation",
+    "delete_file",
+    "overwrite_file",
+    "system_control",
+    "media_control",
+    "create_document",
     "send_external_message",
     "compose_email_draft",
     "modify_workspace_files",
+    "schedule_task",
+    "run_macro",
+    "mcp_tool_call",
+    "skill_execute",
+    "get_system_info",
 ]
 
 
 class MissionCreateRequest(BaseModel):
-    objective: str = Field(..., min_length=3)
+    objective: str = Field(..., min_length=2)
     title: str | None = None
     mission_type: Literal["general", "desktop", "browser", "build"] = "general"
     workspace_path: str | None = None
@@ -49,7 +64,7 @@ class StepPlanSpec(BaseModel):
     action_payload: dict[str, Any] = Field(default_factory=dict)
     risk_tier: int = Field(default=0, ge=0, le=3)
     requires_approval: bool = False
-    verification_method: str = "process_or_observation_check"
+    verification_method: str = "state_verifier"
 
 
 class MissionPlanSchema(BaseModel):

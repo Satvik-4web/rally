@@ -1,0 +1,16 @@
+{
+  "id": "file_operations",
+  "name": "Semantic File Manager & Undo Journal",
+  "version": "3.0.0",
+  "description": "Search files semantically (by name, extension, date hints like last month, or text contents), move, rename, zip, and safely recycle files with Undo support.",
+  "permissions": ["filesystem.read", "filesystem.write", "recycle_bin"],
+  "risk_tier": 1,
+  "always_confirm_tools": ["recycle_file", "overwrite_file"],
+  "tools": [
+    {"name": "search_files", "description": "Find files matching keywords, type, or timeframe"},
+    {"name": "move_file", "description": "Move file to target directory (logged to Undo Journal)"},
+    {"name": "rename_file", "description": "Rename file safely (logged to Undo Journal)"},
+    {"name": "zip_files", "description": "Create ZIP archive of files/folder (logged to Undo Journal)"},
+    {"name": "recycle_file", "description": "Send file to Windows Recycle Bin (requires confirmation)"}
+  ]
+}

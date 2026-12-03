@@ -1,4 +1,4 @@
-import { app, BrowserWindow, globalShortcut, screen, ipcMain } from "electron";
+import { app, BrowserWindow, globalShortcut, screen, ipcMain, dialog } from "electron";
 import path from "path";
 import fs from "fs";
 import http from "http";
@@ -11,15 +11,13 @@ function log(msg: string) {
   } catch {}
 }
 
-log("=== Electron Main Process Booting ===");
+log("=== RALLY 3.0 Electron Main Process Booting ===");
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
-  log("Another instance is already running. Quitting duplicate instance.");
   app.quit();
 } else {
   app.on("second-instance", () => {
-    log("second-instance triggered: focusing Sidecar window");
     if (sidecarWindow && !sidecarWindow.isDestroyed()) {
       if (sidecarWindow.isMinimized()) sidecarWindow.restore();
       sidecarWindow.show();
@@ -30,6 +28,7 @@ if (!gotTheLock) {
 
 let mainWindow: BrowserWindow | null = null;
 let sidecarWindow: BrowserWindow | null = null;
+let overlayWindow: BrowserWindow | null = null;
 let backendProcess: ChildProcess | null = null;
 let isSidecarCollapsed = false;
 
@@ -66,9 +65,7 @@ function getOrchestratorPaths(): { pyExe: string; cwd: string } | null {
   ];
   for (const dir of candidates) {
     const py = path.join(dir, ".venv/Scripts/python.exe");
-    if (fs.existsSync(py)) {
-      return { pyExe: py, cwd: dir };
-    }
+    if (fs.existsSync(py)) return { pyExe: py, cwd: dir };
   }
   return null;
 }
@@ -85,38 +82,37 @@ function getSecurityCredentials(): { apiToken: string; approvalSecret: string } 
   return { apiToken: "", approvalSecret: "" };
 }
 
-function postApi(endpoint: string): Promise<void> {
-  const { apiToken } = getSecurityCredentials();
+function postApi(endpoint: string, bodyObj?: any, includeApprovalSecret = false): Promise<{ statusCode: number; body: string }> {
+  const { apiToken, approvalSecret } = getSecurityCredentials();
   return new Promise((resolve) => {
     try {
+      const payload = bodyObj ? JSON.stringify(bodyObj) : "";
       const headers: Record<string, string> = {
         Host: "127.0.0.1:8765",
+        "Content-Type": "application/json",
       };
-      if (apiToken) {
-        headers["Authorization"] = `Bearer ${apiToken}`;
-      }
+      if (apiToken) headers["Authorization"] = `Bearer ${apiToken}`;
+      if (includeApprovalSecret && approvalSecret) headers["X-Rally-Approval-Token"] = approvalSecret;
+      if (payload) headers["Content-Length"] = String(Buffer.byteLength(payload));
+
       const req = http.request(`http://127.0.0.1:8765/api/v1${endpoint}`, { method: "POST", headers }, (res) => {
-        res.resume();
-        log(`POST ${endpoint} -> ${res.statusCode}`);
-        resolve();
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () => resolve({ statusCode: res.statusCode || 0, body: data }));
       });
-      req.on("error", (err) => {
-        log(`POST ${endpoint} error: ${err.message}`);
-        resolve();
-      });
+      req.on("error", () => resolve({ statusCode: 0, body: "" }));
+      if (payload) req.write(payload);
       req.end();
     } catch {
-      resolve();
+      resolve({ statusCode: 0, body: "" });
     }
   });
 }
 
 async function ensureBackendRunning() {
-  const isUp = await isUrlReachable(`${API_BASE}/health`);
-  if (!isUp) {
+  if (!(await isUrlReachable(`${API_BASE}/health`))) {
     const target = getOrchestratorPaths();
     if (target) {
-      log(`Spawning backend: ${target.pyExe}`);
       backendProcess = spawn(target.pyExe, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8765"], {
         cwd: target.cwd,
         stdio: "ignore",
@@ -124,10 +120,7 @@ async function ensureBackendRunning() {
       });
       for (let i = 0; i < 20; i++) {
         await new Promise((r) => setTimeout(r, 250));
-        if (await isUrlReachable(`${API_BASE}/health`)) {
-          log("Backend came online.");
-          break;
-        }
+        if (await isUrlReachable(`${API_BASE}/health`)) break;
       }
     }
   }
@@ -136,15 +129,12 @@ async function ensureBackendRunning() {
 async function loadAppWindow(win: BrowserWindow, searchParams = "") {
   const isViteUp = await isUrlReachable(DEV_URL);
   if (isViteUp) {
-    log(`Loading Vite DEV_URL: ${DEV_URL}`);
     win.loadURL(`${DEV_URL}${searchParams ? `?${searchParams}` : ""}`);
   } else {
     const distIndex = getDistPath();
     if (fs.existsSync(distIndex)) {
-      log(`Loading distIndex: ${distIndex}`);
       win.loadFile(distIndex, searchParams ? { search: searchParams } : {});
     } else {
-      log(`Fallback loading DEV_URL`);
       win.loadURL(`${DEV_URL}${searchParams ? `?${searchParams}` : ""}`);
     }
   }
@@ -156,13 +146,11 @@ function createMainWindow(): BrowserWindow {
     mainWindow.focus();
     return mainWindow;
   }
-
-  log("Creating mainWindow (Mission Control)...");
   mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 880,
-    backgroundColor: "#0a0d14",
-    title: "RALLY 2.0 — Mission Control & Build Supervisor",
+    width: 1380,
+    height: 900,
+    backgroundColor: "#090b10",
+    title: "RALLY 3.0 — Mission Control & Personal Assistant",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -174,33 +162,25 @@ function createMainWindow(): BrowserWindow {
 }
 
 function getExpandedBounds() {
-  const primaryDisplay = screen.getPrimaryDisplay();
-  const { width, height } = primaryDisplay.workAreaSize;
-  const targetHeight = Math.min(680, height - 30);
-  const targetWidth = 380;
+  const { width, height } = screen.getPrimaryDisplay().workAreaSize;
+  const targetHeight = Math.min(720, height - 28);
+  const targetWidth = 390;
   return {
-    x: width - targetWidth - 10,
-    y: Math.max(15, Math.round((height - targetHeight) / 2)),
+    x: width - targetWidth - 12,
+    y: Math.max(14, Math.round((height - targetHeight) / 2)),
     width: targetWidth,
     height: targetHeight,
   };
 }
 
 function getCollapsedBounds() {
-  const primaryDisplay = screen.getPrimaryDisplay();
-  const { width, height } = primaryDisplay.workAreaSize;
-  return {
-    x: width - 72,
-    y: Math.round(height / 2) - 45,
-    width: 66,
-    height: 90,
-  };
+  const { width, height } = screen.getPrimaryDisplay().workAreaSize;
+  return { x: width - 74, y: Math.round(height / 2) - 45, width: 66, height: 90 };
 }
 
 function ensureSidecarWindow(): BrowserWindow {
   if (!sidecarWindow || sidecarWindow.isDestroyed()) {
     const bounds = getExpandedBounds();
-    log(`Creating Sidecar Agent window: ${JSON.stringify(bounds)}`);
     sidecarWindow = new BrowserWindow({
       ...bounds,
       alwaysOnTop: true,
@@ -208,16 +188,14 @@ function ensureSidecarWindow(): BrowserWindow {
       transparent: false,
       resizable: true,
       hasShadow: true,
-      skipTaskbar: false,
-      backgroundColor: "#070a12",
-      title: "RALLY 2.0 Sidecar Agent",
+      backgroundColor: "#090b10",
+      title: "RALLY 3.0 Sidecar",
       webPreferences: {
         preload: path.join(__dirname, "preload.js"),
         contextIsolation: true,
         nodeIntegration: false,
       },
     });
-
     sidecarWindow.setAlwaysOnTop(true, "floating");
     sidecarWindow.setVisibleOnAllWorkspaces(true);
     loadAppWindow(sidecarWindow, "sidecar=1&companion=1");
@@ -225,23 +203,47 @@ function ensureSidecarWindow(): BrowserWindow {
   return sidecarWindow;
 }
 
+function showHighlightOverlay(box: { x: number; y: number; width: number; height: number; label: string }) {
+  if (!overlayWindow || overlayWindow.isDestroyed()) {
+    const { width, height } = screen.getPrimaryDisplay().bounds;
+    overlayWindow = new BrowserWindow({
+      x: 0,
+      y: 0,
+      width,
+      height,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      focusable: false,
+      webPreferences: {
+        preload: path.join(__dirname, "preload.js"),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    overlayWindow.setIgnoreMouseEvents(true);
+    loadAppWindow(overlayWindow, "overlay=1");
+  }
+  overlayWindow.showInactive();
+  overlayWindow.webContents.send("overlay:target", box);
+  setTimeout(() => {
+    if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.hide();
+  }, 2200);
+}
+
 function toggleSidecarWindow() {
-  log("toggleSidecarWindow triggered");
   const win = ensureSidecarWindow();
-  if (win.isVisible()) {
-    win.hide();
-  } else {
+  if (win.isVisible()) win.hide();
+  else {
     win.show();
     win.focus();
   }
 }
 
 async function activateLiveVoice() {
-  log(">>> HOTKEY / WAKE EVENT TRIGGERED <<<");
   const win = ensureSidecarWindow();
-  if (isSidecarCollapsed) {
-    expandSidecar();
-  }
+  if (isSidecarCollapsed) expandSidecar();
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
@@ -251,78 +253,85 @@ async function activateLiveVoice() {
 
 function collapseSidecar() {
   if (sidecarWindow && !sidecarWindow.isDestroyed()) {
-    const b = getCollapsedBounds();
-    sidecarWindow.setBounds(b);
+    sidecarWindow.setBounds(getCollapsedBounds());
     isSidecarCollapsed = true;
     sidecarWindow.webContents.send("sidecar:state", { collapsed: true });
-    log("Sidecar collapsed into orb");
   }
 }
 
 function expandSidecar() {
   if (sidecarWindow && !sidecarWindow.isDestroyed()) {
-    const b = getExpandedBounds();
-    sidecarWindow.setBounds(b);
+    sidecarWindow.setBounds(getExpandedBounds());
     isSidecarCollapsed = false;
     sidecarWindow.webContents.send("sidecar:state", { collapsed: false });
-    log("Sidecar expanded into full panel");
   }
 }
 
+// --- Out-of-Band Native OS Approval Dialog ---
+ipcMain.handle("approval:native-prompt", async (_evt, req: any) => {
+  const payload = req.action_payload || {};
+  const details = [
+    `Action: ${req.action_summary}`,
+    `Target: ${req.target_summary}`,
+    payload.recipient ? `Recipient: ${payload.recipient}` : "",
+    payload.subject ? `Subject: ${payload.subject}` : "",
+    payload.body ? `\nMessage Body:\n${payload.body}` : "",
+    payload.source_path ? `File Path: ${payload.source_path}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const result = await dialog.showMessageBox({
+    type: "warning",
+    buttons: ["Approve & Execute", "Reject"],
+    defaultId: 1,
+    cancelId: 1,
+    title: `RALLY Security Gate — Tier ${req.risk_tier} Confirmation`,
+    message: "Confirm consequential action before RALLY executes it:",
+    detail: details,
+  });
+
+  if (result.response === 0) {
+    const res = await postApi(`/approvals/${req.id}/approve`, { resolved_by: "native_os_dialog" }, true);
+    return { approved: true, result: res };
+  } else {
+    const res = await postApi(`/approvals/${req.id}/reject`, { resolved_by: "native_os_dialog" }, true);
+    return { approved: false, result: res };
+  }
+});
+
 // IPC Handlers
 ipcMain.handle("security:get-tokens", () => {
-  return getSecurityCredentials();
+  const { apiToken } = getSecurityCredentials();
+  // Renderer holds API bearer token; APPROVAL_SECRET remains out-of-band in Electron Main for native OS dialog
+  return { apiToken, approvalSecret: "" };
 });
 ipcMain.on("sidecar:collapse", () => collapseSidecar());
 ipcMain.on("sidecar:expand", () => expandSidecar());
-ipcMain.on("sidecar:toggle", () => {
-  if (isSidecarCollapsed) expandSidecar();
-  else collapseSidecar();
-});
-ipcMain.on("dashboard:open", () => {
-  createMainWindow();
-});
-ipcMain.on("voice:wake", () => {
-  activateLiveVoice();
-});
+ipcMain.on("sidecar:toggle", () => (isSidecarCollapsed ? expandSidecar() : collapseSidecar()));
+ipcMain.on("dashboard:open", () => createMainWindow());
+ipcMain.on("voice:wake", () => activateLiveVoice());
+ipcMain.on("overlay:show", (_e, box) => showHighlightOverlay(box));
 
 app.whenReady().then(() => {
-  log("app.whenReady resolved — Instant window initialization");
-
-  // Show the Sidecar Agent on the right edge IMMEDIATELY
   const sidecar = ensureSidecarWindow();
   sidecar.show();
-  sidecar.focus();
-  log("Sidecar Agent displayed on screen immediately");
-
-  // Show main window
   createMainWindow();
-  log("Main window initialized");
 
-  // Register Global Hotkeys immediately
+  // Non-colliding Global Shortcuts
   const hotkeys = [
-    { key: "CommandOrControl+Shift+Space", fn: activateLiveVoice },
-    { key: "CommandOrControl+Space", fn: activateLiveVoice },
-    { key: "Alt+Space", fn: activateLiveVoice },
-    { key: "CommandOrControl+Shift+A", fn: activateLiveVoice },
-    { key: "CommandOrControl+Shift+V", fn: activateLiveVoice },
+    { key: "CommandOrControl+Alt+Space", fn: activateLiveVoice },
     { key: "F9", fn: activateLiveVoice },
-    { key: "F8", fn: activateLiveVoice },
-    { key: "F7", fn: activateLiveVoice },
-    { key: "CommandOrControl+Shift+R", fn: toggleSidecarWindow },
-    { key: "CommandOrControl+Shift+X", fn: () => postApi("/desktop/stop") },
+    { key: "CommandOrControl+Alt+R", fn: toggleSidecarWindow },
+    { key: "CommandOrControl+Alt+Backspace", fn: () => postApi("/desktop/stop") },
   ];
-
   for (const h of hotkeys) {
     try {
       const ok = globalShortcut.register(h.key, h.fn);
       log(`Hotkey [${h.key}]: ${ok ? "ACTIVE" : "OCCUPIED"}`);
-    } catch (e: any) {
-      log(`Hotkey [${h.key}] error: ${e.message}`);
-    }
+    } catch {}
   }
 
-  // Ensure backend is running in background without blocking UI
   ensureBackendRunning().then(() => {
     postApi("/voice/start");
   });

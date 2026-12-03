@@ -98,10 +98,13 @@ class ApprovalRequest(Base):
     action_summary = Column(Text, nullable=False)
     target_summary = Column(Text, nullable=False)
     consequence_summary = Column(Text, nullable=False)
+    action_payload_json = Column(Text, nullable=False, default="{}")
     reversible = Column(Boolean, nullable=False, default=False)
     risk_tier = Column(Integer, nullable=False, default=2)
     status = Column(String(32), nullable=False, default="pending")
+    channel = Column(String(64), nullable=False, default="out_of_band_dialog")
     requested_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
     resolved_at = Column(DateTime(timezone=True), nullable=True)
     resolved_by = Column(String(64), nullable=True)
     user_comment = Column(Text, nullable=True)
@@ -204,4 +207,62 @@ class CorrectionRecord(Base):
     original_intent = Column(Text, nullable=False)
     corrected_action = Column(Text, nullable=False)
     context_tags_json = Column(Text, nullable=False, default="[]")
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class UndoEntry(Base):
+    __tablename__ = "undo_entries"
+
+    id = Column(String(32), primary_key=True, default=lambda: new_id("und"))
+    mission_id = Column(String(32), nullable=True)
+    operation_type = Column(String(64), nullable=False)  # move, rename, zip, create_doc, copy
+    description = Column(Text, nullable=False)
+    source_path = Column(Text, nullable=True)
+    dest_path = Column(Text, nullable=True)
+    metadata_json = Column(Text, nullable=False, default="{}")
+    undone = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class SavedMacro(Base):
+    __tablename__ = "saved_macros"
+
+    id = Column(String(32), primary_key=True, default=lambda: new_id("mac"))
+    name = Column(String(128), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=False, default="")
+    steps_json = Column(Text, nullable=False, default="[]")
+    trigger_phrase = Column(String(255), nullable=True)
+    run_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class ScheduledTask(Base):
+    __tablename__ = "scheduled_tasks"
+
+    id = Column(String(32), primary_key=True, default=lambda: new_id("sch"))
+    name = Column(String(128), nullable=False)
+    trigger_type = Column(String(32), nullable=False)  # "once", "interval", "download_complete", "file_watch"
+    trigger_config_json = Column(Text, nullable=False, default="{}")
+    command_text = Column(Text, nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True)
+    status = Column(String(32), nullable=False, default="active")
+    next_run_at = Column(DateTime(timezone=True), nullable=True)
+    last_run_at = Column(DateTime(timezone=True), nullable=True)
+    last_result = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class McpServerConfig(Base):
+    __tablename__ = "mcp_servers"
+
+    id = Column(String(32), primary_key=True, default=lambda: new_id("mcp"))
+    name = Column(String(128), unique=True, nullable=False)
+    transport = Column(String(32), nullable=False, default="stdio")
+    command = Column(Text, nullable=False)
+    args_json = Column(Text, nullable=False, default="[]")
+    env_json = Column(Text, nullable=False, default="{}")
+    enabled = Column(Boolean, nullable=False, default=True)
+    status = Column(String(32), nullable=False, default="registered")
+    tools_json = Column(Text, nullable=False, default="[]")
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)

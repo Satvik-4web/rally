@@ -1,0 +1,13 @@
+{
+  "id": "media_control",
+  "name": "YouTube & Spotify Direct Media Controller",
+  "version": "3.0.0",
+  "description": "Resolves artist/song preferences, opens exact YouTube watch links or Spotify URIs, and controls playback (next, pause, volume).",
+  "permissions": ["media.playback", "browser.navigate"],
+  "risk_tier": 1,
+  "tools": [
+    {"name": "play_youtube", "description": "Resolve video ID and open YouTube watch URL directly"},
+    {"name": "play_spotify", "description": "Open Spotify desktop via spotify: URI protocol"},
+    {"name": "media_control", "description": "Send play/pause, next track, previous track, or mute"}
+  ]
+}

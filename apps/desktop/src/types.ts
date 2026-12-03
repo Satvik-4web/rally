@@ -30,43 +30,59 @@ export interface ApprovalRequest {
   action_summary: string;
   target_summary: string;
   consequence_summary: string;
+  action_payload?: Record<string, any>;
   reversible: boolean;
   risk_tier: number;
   status: string;
+  channel?: string;
+  expires_at?: string | null;
 }
 
-export interface EvidenceRecord {
+export interface Contact {
   id: string;
-  mission_id: string;
-  evidence_type: string;
-  local_path?: string | null;
-  metadata: Record<string, any>;
-  redaction_status: string;
-  created_at: string;
+  name: string;
+  email?: string | null;
+  phone?: string | null;
+  relationship?: string;
+  aliases: string[];
 }
 
-export interface VoiceStatus {
-  state: string;
-  listening_enabled: boolean;
-  wake_word: string;
-  volume: number;
-  selected_microphone: string;
-  selected_mic_index: number | null;
-  in_conversation_window: boolean;
-  conversation_window_remaining_sec: number;
-  conversation_Window_remaining_sec: number;
-  last_transcript: string;
-  last_spoken_response: string;
-  current_action: string;
-  current_structured_task: any;
-  windows_startup_enabled: boolean;
-  error?: string | null;
-  history: Array<{
-    id: string;
-    timestamp: string;
-    transcript: string;
-    spoken_response: string;
-    structured_task: any;
-    mission_id?: string | null;
-  }>;
+export interface UndoEntry {
+  id: string;
+  operation_type: string;
+  description: string;
+  source_path?: string | null;
+  dest_path?: string | null;
+  undone: boolean;
+  created_at?: string;
+}
+
+export interface SkillManifest {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  permissions: string[];
+  risk_tier: number;
+  tools: Array<{ name: string; description: string }>;
+}
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  trigger_type: string;
+  command_text: string;
+  enabled: boolean;
+  status: string;
+  next_run_at?: string | null;
+  last_result?: string | null;
+}
+
+export interface SavedMacro {
+  id: string;
+  name: string;
+  description: string;
+  trigger_phrase?: string | null;
+  steps: any[];
+  run_count: number;
 }

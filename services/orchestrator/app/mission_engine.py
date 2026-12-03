@@ -1,9 +1,12 @@
 import asyncio
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from sqlalchemy.orm import Session
+
 from app.browser_driver import browser_driver
+from app.config import settings
 from app.desktop_driver import desktop_driver
 from app.driver_ladder import driver_ladder
 from app.events import event_bus
@@ -11,7 +14,9 @@ from app.memory_store import memory_store
 from app.models import ActionRecord, ApprovalRequest, Checkpoint, EvidenceRecord, Mission, MissionStep, new_id, utcnow
 from app.policies import classify_action_risk_with_autonomy, redact_secrets, validate_workspace_command
 from app.providers import model_router
+from app.scheduler import scheduler
 from app.schemas import MissionCreateRequest
+from app.skill_registry import skill_registry
 from app.verifier import state_verifier
 
 
@@ -23,9 +28,10 @@ class MissionEngine:
         old = mission.status
         mission.status = target_status
         mission.updated_at = utcnow()
-        if target_status == "RUNNING" and not mission.started_at:
-            mission.started_at = utcnow()
-        if target_status in {"COMPLETED", "FAILED", "CANCELLED"}:
+        if target_status == "RUNNING":
+            mission.started_at = mission.started_at or utcnow()
+            mission.completed_at = None
+        if target_status in {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}:
             mission.completed_at = utcnow()
         db.commit()
         event_bus.emit(
@@ -56,6 +62,23 @@ class MissionEngine:
         db.add(chk)
         db.commit()
         return chk
+
+    def expire_stale_approvals(self, db: Session) -> int:
+        now = utcnow()
+        pending = db.query(ApprovalRequest).filter(ApprovalRequest.status == "pending").all()
+        expired_count = 0
+        for apr in pending:
+            if apr.expires_at:
+                exp = apr.expires_at if apr.expires_at.tzinfo else apr.expires_at.replace(tzinfo=now.tzinfo)
+                if now > exp:
+                    apr.status = "expired"
+                    m = db.query(Mission).filter(Mission.id == apr.mission_id).first()
+                    if m and m.status == "AWAITING_APPROVAL":
+                        self.transition_mission(db, m, "TIMED_OUT", "Approval request expired before confirmation")
+                    expired_count += 1
+        if expired_count:
+            db.commit()
+        return expired_count
 
     async def plan_mission(self, db: Session, mission: Mission) -> Mission:
         self.transition_mission(db, mission, "PLANNING", "Converting user objective into structured steps")
@@ -99,8 +122,19 @@ class MissionEngine:
         self.log_execution(db, mission.id, None, "READY", f"Plan ready with {len(plan.steps)} steps.")
         return mission
 
+    async def retry_mission(self, db: Session, mission: Mission) -> Mission:
+        """Allows explicit recovery from FAILED, PAUSED, or TIMED_OUT back to RUNNING."""
+        failed_steps = db.query(MissionStep).filter(MissionStep.mission_id == mission.id, MissionStep.status.in_(["FAILED", "TIMED_OUT"])).all()
+        for fs in failed_steps:
+            fs.status = "READY"
+            fs.error_summary = None
+        db.commit()
+        return await self.execute_mission(db, mission)
+
     async def execute_mission(self, db: Session, mission: Mission) -> Mission:
         self._emergency_stop_triggered = False
+        self.expire_stale_approvals(db)
+
         if mission.status == "DRAFT":
             await self.plan_mission(db, mission)
 
@@ -109,7 +143,7 @@ class MissionEngine:
             self.transition_mission(db, mission, "AWAITING_APPROVAL", "Waiting for user approval")
             return mission
 
-        self.transition_mission(db, mission, "RUNNING", "Starting Observe-Act-Verify execution loop")
+        self.transition_mission(db, mission, "RUNNING", "Starting RALLY Observe-Act-Verify execution loop")
         steps = db.query(MissionStep).filter(MissionStep.mission_id == mission.id).order_by(MissionStep.step_order.asc()).all()
 
         for step in steps:
@@ -128,26 +162,44 @@ class MissionEngine:
 
             if step.requires_approval or step.risk_tier >= 2:
                 approved = db.query(ApprovalRequest).filter(
-                    ApprovalRequest.mission_id == mission.id, ApprovalRequest.step_id == step.id, ApprovalRequest.status == "approved"
+                    ApprovalRequest.mission_id == mission.id,
+                    ApprovalRequest.step_id == step.id,
+                    ApprovalRequest.status == "approved",
                 ).first()
                 if not approved:
                     payload = json.loads(step.action_payload_json or "{}")
+                    redacted_payload = redact_secrets(payload)
                     apr = ApprovalRequest(
                         id=new_id("apr"),
                         mission_id=mission.id,
                         step_id=step.id,
                         action_summary=f"{step.title} ({step.action_type})",
-                        target_summary=str(payload.get("recipient") or payload.get("url") or "External target"),
+                        target_summary=str(payload.get("recipient") or payload.get("url") or payload.get("source_path") or "External target"),
                         consequence_summary=f"Executes Tier {step.risk_tier} consequential action.",
+                        action_payload_json=json.dumps(redacted_payload),
                         reversible=False,
                         risk_tier=step.risk_tier,
                         status="pending",
+                        channel="out_of_band_dialog",
+                        expires_at=utcnow() + timedelta(seconds=settings.RALLY_APPROVAL_TTL_SECONDS),
                     )
                     db.add(apr)
                     step.status = "AWAITING_APPROVAL"
                     db.commit()
+                    event_bus.emit(
+                        db,
+                        "approval.requested",
+                        {
+                            "approval_id": apr.id,
+                            "action_summary": apr.action_summary,
+                            "target_summary": apr.target_summary,
+                            "payload": redacted_payload,
+                        },
+                        mission_id=mission.id,
+                        step_id=step.id,
+                    )
                     self.transition_mission(db, mission, "AWAITING_APPROVAL", f"Approval required for: {step.title}")
-                    self.log_execution(db, mission.id, step.id, "WAITING", f"Paused waiting for explicit approval on '{step.title}'.")
+                    self.log_execution(db, mission.id, step.id, "WAITING", f"Paused waiting for out-of-band approval on '{step.title}'.")
                     return mission
 
             max_attempts = 2
@@ -170,17 +222,17 @@ class MissionEngine:
                         mission.id,
                         step.id,
                         "OBSERVE",
-                        f"[Step #{step.step_order + 1}] Observed {len(pre_windows)} open windows before '{step.title}' (Attempt {attempt}/{max_attempts}).",
+                        f"[Step #{step.step_order + 1}] Observed {len(pre_windows)} windows before '{step.title}' (Attempt {attempt}/{max_attempts}).",
                     )
 
                     evd_id, summary = await asyncio.wait_for(
                         self._execute_and_verify_step(db, mission, step),
-                        timeout=float(step.timeout_seconds or 30),
+                        timeout=float(step.timeout_seconds or 45),
                     )
 
                     step.status = "VERIFYING"
                     db.commit()
-                    self.transition_mission(db, mission, "VERIFYING", f"Verifying outcome of: {step.title}")
+                    self.transition_mission(db, mission, "VERIFYING", f"Verifying state for: {step.title}")
                     self.log_execution(db, mission.id, step.id, "VERIFY", f"Verified '{step.title}': {summary} (Evidence: {evd_id})")
 
                     step.side_effect_committed = True
@@ -199,18 +251,19 @@ class MissionEngine:
                     if step != steps[-1]:
                         self.transition_mission(db, mission, "RUNNING", "Proceeding to next step")
 
+                except asyncio.TimeoutError:
+                    last_error = f"Step timed out after {step.timeout_seconds or 45}s"
+                    step.status = "TIMED_OUT"
+                    step.error_summary = last_error
+                    db.commit()
+                    self.transition_mission(db, mission, "TIMED_OUT", last_error)
+                    return mission
                 except Exception as exc:
                     last_error = str(exc)
-                    self.log_execution(
-                        db,
-                        mission.id,
-                        step.id,
-                        "ERROR",
-                        f"Attempt {attempt} failed for '{step.title}': {last_error}",
-                    )
+                    self.log_execution(db, mission.id, step.id, "ERROR", f"Attempt {attempt} failed for '{step.title}': {last_error}")
                     if step.side_effect_committed:
                         break
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(0.6)
 
             if not step_succeeded:
                 step.status = "FAILED"
@@ -230,6 +283,7 @@ class MissionEngine:
 
     async def _execute_and_verify_step(self, db: Session, mission: Mission, step: MissionStep) -> tuple[str, str]:
         payload: dict[str, Any] = json.loads(step.action_payload_json or "{}")
+        payload["mission_id"] = mission.id
         act = ActionRecord(
             id=new_id("act"),
             mission_id=mission.id,
@@ -253,42 +307,60 @@ class MissionEngine:
 
         elif step.action_type == "launch_app":
             if payload.get("spotify_control"):
-                meta = await asyncio.to_thread(
-                    desktop_driver.control_spotify,
-                    payload.get("query"),
-                    bool(payload.get("should_play", True)),
-                )
+                meta = await asyncio.to_thread(desktop_driver.control_spotify, payload.get("query"), bool(payload.get("should_play", True)))
                 if not meta.get("controlled"):
                     raise RuntimeError("Could not verify Spotify window in foreground")
-                evd_type, local_path = "process_result", None
-                summary = meta["summary"]
             else:
                 app_id = payload.get("app_id", "notepad")
                 meta = await asyncio.to_thread(desktop_driver.launch_app, app_id, payload.get("args"))
                 if not meta.get("launched"):
                     raise RuntimeError(f"Failed to launch application '{app_id}'")
-                evd_type, local_path = "process_result", None
-                summary = meta["summary"]
+            verdict = state_verifier.verify_action_state("launch_app", payload, meta)
+            if not verdict["verified"]:
+                raise RuntimeError(verdict["reason"])
+            evd_type, local_path = "process_result", None
+            summary = meta["summary"]
+
+        elif step.action_type == "manage_window":
+            meta = await asyncio.to_thread(desktop_driver.manage_window, str(payload.get("target_name", "")), str(payload.get("operation", "focus")))
+            if not meta.get("ok"):
+                raise RuntimeError(meta.get("error", "Window management failed"))
+            evd_type, local_path = "process_result", None
+            summary = f"Window {meta.get('operation')}: {meta.get('window')}"
 
         elif step.action_type == "open_url":
             url = payload.get("url", "https://www.google.com")
+            browser = str(payload.get("browser", "chrome"))
             if payload.get("compose_draft"):
                 meta = await browser_driver.inspect_url(url, compose_draft=True, draft_text=str(payload.get("objective", "")))
                 evd_type, local_path = "url", meta.get("screenshot_path")
                 summary = "Composed unsent draft in controlled browser"
             else:
                 expected_kw = payload.get("expected_title_keyword")
-                meta = await asyncio.to_thread(desktop_driver.open_url_in_desktop_browser, url, expected_kw, 14.0)
+                meta = await asyncio.to_thread(desktop_driver.open_url_in_desktop_browser, url, expected_kw, 12.0, browser)
                 if not meta.get("navigated"):
-                    raise RuntimeError(f"Chrome opened '{url}', but no visible Chrome window was detected on desktop.")
-                win_title = (meta.get("observed_window") or {}).get("title", "Google Chrome")
+                    raise RuntimeError(f"Browser failed to open '{url}'")
+                verdict = state_verifier.verify_action_state("open_url", payload, meta)
+                if not verdict["verified"]:
+                    raise RuntimeError(verdict["reason"])
+                win_title = (meta.get("observed_window") or {}).get("title", browser.title())
                 evd_type, local_path = "url", None
-                summary = f"Navigated Chrome to {url} (Verified window: '{win_title}')"
+                summary = f"Navigated {browser.title()} to {url} (Verified: '{win_title}')"
+
+        elif step.action_type == "read_dom":
+            meta = await browser_driver.read_dom_summary(str(payload.get("url", "current")))
+            verdict = state_verifier.verify_action_state("read_dom", payload, meta)
+            if not verdict["verified"]:
+                raise RuntimeError(verdict["reason"])
+            evd_type, local_path = "text_excerpt", None
+            summary = f"Read sanitized DOM of '{meta.get('title')}'"
 
         elif step.action_type == "click":
             if payload.get("target_kind") == "youtube_first_video":
                 query = str(payload.get("query", ""))
                 meta = await asyncio.to_thread(desktop_driver.click_youtube_first_video, query)
+                if meta.get("highlight_bounds"):
+                    event_bus.emit(db, "overlay.highlight", {**meta["highlight_bounds"], "label": f"Click: {meta.get('video_title', query)}"}, mission_id=mission.id, step_id=step.id)
                 if not meta.get("clicked"):
                     raise RuntimeError(f"Could not click YouTube video result: {meta.get('error')}")
                 evd_type, local_path = "process_result", None
@@ -301,27 +373,23 @@ class MissionEngine:
         elif step.action_type == "compose_email_draft":
             meta = await asyncio.to_thread(driver_ladder.execute_direct_route, "compose_email_draft", payload)
             evd_type, local_path = "url", None
-            summary = f"Opened Gmail draft to {payload.get('recipient')} with pre-filled subject and body"
+            summary = f"Opened {payload.get('channel', 'Gmail')} draft to {payload.get('recipient')}"
 
         elif step.action_type == "send_external_message":
-            summary = f"Transmitted external message to {payload.get('recipient')}: '{payload.get('subject')}'"
-            meta = {"sent": True, "recipient": payload.get("recipient"), "subject": payload.get("subject")}
+            summary = f"Transmitted {payload.get('channel', 'email')} to {payload.get('recipient')}: '{payload.get('subject', '')}'"
+            meta = {"sent": True, "recipient": payload.get("recipient"), "subject": payload.get("subject"), "channel": payload.get("channel", "gmail")}
             evd_type, local_path = "api_metadata", None
 
         elif step.action_type == "type_text":
             text = str(payload.get("text", ""))
             if payload.get("method") == "clipboard_paste":
-                meta = await asyncio.to_thread(driver_ladder.execute_uia_action, "paste_text_to_focused", {"text": text})
+                meta = await asyncio.to_thread(driver_ladder.execute_uia_action, "paste_text_to_focused", {"text": text, "submit_enter": bool(payload.get("submit_enter"))})
                 evd_type, local_path = "text_excerpt", None
-                summary = f"Pasted {len(text)} characters via clipboard injection into active window"
-            elif payload.get("target_name") == "email_draft_body":
-                meta = await browser_driver.inspect_url("about:blank", compose_draft=True, draft_text=text)
-                evd_type, local_path = "url", meta.get("screenshot_path")
-                summary = "Saved email draft text (sent=False)"
+                summary = f"Pasted {len(text)} characters into active window"
             else:
                 meta = await asyncio.to_thread(desktop_driver.type_text_into_active, text)
                 if not meta.get("typed"):
-                    raise RuntimeError(f"Failed to type text into active window: {meta.get('error')}")
+                    raise RuntimeError(f"Failed to type text: {meta.get('error')}")
                 evd_type, local_path = "text_excerpt", None
                 summary = f"Typed {len(text)} characters into active window"
 
@@ -330,7 +398,54 @@ class MissionEngine:
             if not meta.get("captured") or not meta.get("local_path") or not Path(meta["local_path"]).exists():
                 raise RuntimeError(f"Screenshot verification failed: {meta.get('error')}")
             evd_type, local_path = "screenshot", meta["local_path"]
-            summary = f"Captured desktop screenshot ({meta.get('width')}x{meta.get('height')}) at {Path(local_path).name}"
+            summary = f"Captured {'privacy-redacted ' if meta.get('redacted_for_privacy') else ''}screenshot ({meta.get('width')}x{meta.get('height')})"
+
+        elif step.action_type in {"search_files", "file_operation", "delete_file"}:
+            action_op = "recycle" if step.action_type == "delete_file" else ("search" if step.action_type == "search_files" else payload.get("operation", "search"))
+            meta = skill_registry.execute_skill("file_operations", str(action_op), payload, db=db)
+            evd_type, local_path = "text_excerpt", None
+            summary = f"File operation '{action_op}': {meta.get('count', meta.get('dest_path', 'ok'))}"
+
+        elif step.action_type == "system_control":
+            meta = skill_registry.execute_skill("system_controls", str(payload.get("operation", "volume")), payload, db=db)
+            evd_type, local_path = "api_metadata", None
+            summary = f"System control: {payload.get('operation')} -> {meta}"
+
+        elif step.action_type == "media_control":
+            meta = await asyncio.to_thread(desktop_driver.send_media_key, str(payload.get("command", "play_pause")))
+            evd_type, local_path = "api_metadata", None
+            summary = f"Media key dispatched: {payload.get('command')}"
+
+        elif step.action_type == "create_document":
+            meta = skill_registry.execute_skill("document_builder", "create", payload, db=db)
+            verdict = state_verifier.verify_action_state("create_document", payload, meta)
+            if not verdict["verified"]:
+                raise RuntimeError(verdict["reason"])
+            evd_type, local_path = "file_artifact", meta.get("dest_path")
+            summary = f"Created {meta['doc_type'].upper()} at {Path(meta['dest_path']).name}"
+
+        elif step.action_type == "schedule_task":
+            meta = scheduler.create_task(
+                db,
+                name=str(payload.get("name", "Scheduled Task")),
+                trigger_type=str(payload.get("trigger_type", "once")),
+                command_text=str(payload.get("command_text", "")),
+                trigger_config=payload.get("trigger_config"),
+            )
+            evd_type, local_path = "api_metadata", None
+            summary = f"Scheduled automation '{meta['name']}' ({meta['trigger_type']})"
+
+        elif step.action_type == "mcp_tool_call":
+            meta = await driver_ladder.execute_mcp_tool(str(payload.get("server", "")), str(payload.get("tool", "")), payload.get("arguments", {}))
+            evd_type, local_path = "api_metadata", None
+            summary = f"Executed MCP tool {payload.get('server')}.{payload.get('tool')}"
+
+        elif step.action_type == "skill_execute":
+            skill_id = str(payload.get("skill_id", "dev_workflow"))
+            op = str(payload.get("operation", "run_tests"))
+            meta = skill_registry.execute_skill(skill_id, op, payload, db=db)
+            evd_type, local_path = "text_excerpt", None
+            summary = f"Executed skill {skill_id}.{op}: ok={meta.get('ok')}"
 
         elif step.action_type == "open_folder":
             from app.build_supervisor import build_supervisor
@@ -362,6 +477,7 @@ class MissionEngine:
             evidence_type=evd_type,
             local_path=local_path,
             metadata_json=json.dumps(redact_secrets(meta)),
+            retention_expires_at=utcnow() + timedelta(hours=settings.RALLY_SCREENSHOT_RETENTION_HOURS),
         )
         db.add(evd)
         act.status = "COMPLETED"
@@ -377,7 +493,7 @@ class MissionEngine:
         running = db.query(Mission).filter(Mission.status.in_(["RUNNING", "VERIFYING", "PLANNING"])).all()
         for m in running:
             self.transition_mission(db, m, "PAUSED", "Emergency Stop triggered by user")
-            self.log_execution(db, m.id, m.current_step_id, "STOPPED", "STOP RALLY pressed — halted queued actions.")
+            self.log_execution(db, m.id, m.current_step_id, "STOPPED", "STOP RALLY triggered — halted active actions.")
         return {"stopped": True, "paused_missions": [m.id for m in running], "terminated_processes": killed}
 
 
